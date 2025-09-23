@@ -1,0 +1,283 @@
+/*
+* Copyright (c) Huawei Technologies Co., Ltd. 2020-2021. All rights reserved.
+* gazelle is licensed under the Mulan PSL v2.
+* You can use this software according to the terms and conditions of the Mulan PSL v2.
+* You may obtain a copy of Mulan PSL v2 at:
+*     http://license.coscl.org.cn/MulanPSL2
+* THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR
+* IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR
+* PURPOSE.
+* See the Mulan PSL v2 for more details.
+*/
+
+#include <securec.h>
+#include <lwip/memp.h>
+#include <lwip/lwipopts.h>
+#include <lwip/sys.h>
+#include <lwip/reg_sock.h>
+#include <rte_ring.h>
+#include <rte_malloc.h>
+#include <rte_ethdev.h>
+#include <rte_gro.h>
+#include <rte_net.h>
+
+#include "lstack_cfg.h"
+#include "lstack_dpdk.h"
+#include "lstack_ethdev.h"
+#include "lstack_control_plane.h"
+#include "lstack_log.h"
+#include "dpdk_common.h"
+#include "lstack_protocol_stack.h"
+#include "gazelle_reg_msg.h"
+#include "lstack_lwip.h"
+#include "lstack_vdev.h"
+
+/* INUSE_TX_PKTS_WATERMARK < VDEV_RX_QUEUE_SZ;
+ * USE_RX_PKTS_WATERMARK < FREE_RX_QUEUE_SZ.
+ * less, means more available mbuf.
+ * more, means less available mbuf.
+ */
+#define INUSE_TX_PKTS_WATERMARK         (VDEV_TX_QUEUE_SZ >> 2)
+#define USED_RX_PKTS_WATERMARK          (FREE_RX_QUEUE_SZ >> 2)
+
+#define IPV4_MASK                       (0xf0)
+#define IPV4_VERION                     (0x40)
+
+#define TCP_HDR_LEN(tcp_hdr)            (((tcp_hdr)->data_off & 0xf0) >> 2)
+
+static uint32_t ltran_rx_poll(struct protocol_stack *stack, struct rte_mbuf **pkts, uint32_t max_mbuf)
+{
+    uint32_t rcvd_pkts;
+    uint32_t nr_pkts;
+    struct rte_mbuf *free_buf[DPDK_PKT_BURST_SIZE];
+
+    rcvd_pkts = gazelle_ring_sc_dequeue(stack->rx_ring, (void **)pkts, max_mbuf);
+
+    stack->rx_ring_used += rcvd_pkts;
+    if (unlikely(stack->rx_ring_used >= USED_RX_PKTS_WATERMARK)) {
+        uint32_t free_cnt = LWIP_MIN(stack->rx_ring_used, RING_SIZE(DPDK_PKT_BURST_SIZE));
+        int32_t ret = gazelle_alloc_pktmbuf(stack->rxtx_pktmbuf_pool, (struct rte_mbuf **)free_buf, free_cnt);
+        if (likely(ret == 0)) {
+            nr_pkts = gazelle_ring_sp_enqueue(stack->rx_ring, (void **)free_buf, free_cnt);
+            stack->rx_ring_used -= nr_pkts;
+        } else {
+            stack->stats.rx_allocmbuf_fail++;
+            MYERRLOG("MBUF pool(%p): No Buffers, rx_allocmbuf_fail=%lu", 
+                stack->rxtx_pktmbuf_pool, stack->stats.rx_allocmbuf_fail);
+        }
+    }
+
+    return rcvd_pkts;
+}
+
+static uint32_t vdev_rx_poll(struct protocol_stack *stack, struct rte_mbuf **pkts, uint32_t max_mbuf)
+{
+#if GAZELLE_NO_GRO
+    uint32_t pkt_num = rte_eth_rx_burst(stack->port_id, stack->queue_id, pkts, max_mbuf);
+    return pkt_num;
+#else   
+    struct rte_gro_param gro_param = {
+        .gro_types = RTE_GRO_TCP_IPV4,
+        /* 8*16=128(max) */
+        .max_flow_num = 8,
+        .max_item_per_flow = 16,
+    };
+
+    uint32_t pkt_num = rte_eth_rx_burst(stack->port_id, stack->queue_id, pkts, max_mbuf);
+    if (pkt_num <= 1) {
+        return pkt_num;
+    }
+
+    for (uint32_t i = 0; i < pkt_num; i++) {
+        struct rte_ether_hdr *ethh = rte_pktmbuf_mtod(pkts[i], struct rte_ether_hdr *);
+        if (unlikely(RTE_BE16(RTE_ETHER_TYPE_IPV4) != ethh->ether_type)) {
+            continue;
+        }
+        pkts[i]->l2_len = sizeof(struct rte_ether_hdr);
+
+        struct rte_ipv4_hdr *iph = rte_pktmbuf_mtod_offset(pkts[i], struct rte_ipv4_hdr *,
+            sizeof(struct rte_ether_hdr));
+        if (unlikely((iph->version_ihl & IPV4_MASK) != IPV4_VERION)) {
+            continue;
+        }
+        pkts[i]->l3_len = sizeof(struct rte_ipv4_hdr);
+
+        struct rte_tcp_hdr *tcp_hdr = rte_pktmbuf_mtod_offset(pkts[i], struct rte_tcp_hdr *,
+            sizeof(struct rte_ether_hdr) + sizeof(struct rte_ipv4_hdr));
+        pkts[i]->l4_len = TCP_HDR_LEN(tcp_hdr);
+
+        pkts[i]->packet_type = RTE_PTYPE_L3_IPV4 | RTE_PTYPE_L4_TCP;
+    }
+    pkt_num =  rte_gro_reassemble_burst(pkts, pkt_num, &gro_param);
+
+    return pkt_num;
+#endif
+}
+
+static uint32_t ltran_tx_xmit(struct protocol_stack *stack, struct rte_mbuf **pkts, uint32_t nr_pkts)
+{
+    uint32_t sent_pkts = 0;
+    struct rte_mbuf *free_buf[DPDK_PKT_BURST_SIZE];
+    const uint32_t tbegin = sys_now();
+
+    do {
+        if (unlikely(stack->tx_ring_used >= INUSE_TX_PKTS_WATERMARK)) {
+            uint32_t free_pkts = gazelle_ring_sc_dequeue(stack->tx_ring, (void **)free_buf, stack->tx_ring_used);
+            for (uint32_t i = 0; i < free_pkts; i++) {
+                rte_pktmbuf_free(free_buf[i]);
+            }
+            stack->tx_ring_used -= free_pkts;
+        }
+
+        sent_pkts += gazelle_ring_sp_enqueue(stack->tx_ring, (void **)(&pkts[sent_pkts]), nr_pkts - sent_pkts);
+    } while ((sent_pkts < nr_pkts) && (ENQUEUE_RING_RETRY_TIMEOUT > sys_now() - tbegin) && get_register_state());
+
+    stack->tx_ring_used += sent_pkts;
+    return sent_pkts;
+}
+
+static uint32_t vdev_tx_xmit(struct protocol_stack *stack, struct rte_mbuf **pkts, uint32_t nr_pkts)
+{
+    uint32_t sent_pkts = 0;
+
+    if (rte_eth_tx_prepare(stack->port_id, stack->queue_id, pkts, nr_pkts) != nr_pkts) {
+        stack->stats.tx_prepare_fail++;
+        LSTACK_LOG(INFO, LSTACK, "rte_eth_tx_prepare failed\n");
+    }
+
+    for (uint32_t i = 0; i < nr_pkts; i++) {
+        struct rte_ether_hdr *ethh = rte_pktmbuf_mtod(pkts[i], struct rte_ether_hdr *);
+            if (unlikely(RTE_BE16(RTE_ETHER_TYPE_ARP) == ethh->ether_type)) {
+                MYLOG("vdev_tx_xmit: ARP packet, src=%02x%02x%02x%02x%02x%02x, dest=%02x%02x%02x%02x%02x%02x",
+                    ethh->src_addr.addr_bytes[0], ethh->src_addr.addr_bytes[1], ethh->src_addr.addr_bytes[2],
+                    ethh->src_addr.addr_bytes[3], ethh->src_addr.addr_bytes[4], ethh->src_addr.addr_bytes[5],
+                    ethh->dst_addr.addr_bytes[0], ethh->dst_addr.addr_bytes[1], ethh->dst_addr.addr_bytes[2],
+                    ethh->dst_addr.addr_bytes[3], ethh->dst_addr.addr_bytes[4], ethh->dst_addr.addr_bytes[5]
+                    );
+            } 
+    }
+
+    do {
+        sent_pkts += rte_eth_tx_burst(stack->port_id, stack->queue_id, &pkts[sent_pkts], nr_pkts - sent_pkts);
+    } while (sent_pkts < nr_pkts);
+
+    return sent_pkts;
+}
+
+int32_t vdev_reg_xmit(enum reg_ring_type type, struct gazelle_quintuple *qtuple)
+{
+    if (qtuple == NULL) {
+        return -1;
+    }
+
+#if GAZELLE_USE_MY_LSTACK_RSS_LOG
+    char saddr[64], daddr[64];
+    __my_addr_to_str(saddr, qtuple->src_ip, qtuple->src_port);
+    __my_addr_to_str(daddr, qtuple->dst_ip, qtuple->dst_port);
+
+    MY_RSS_LOG("type=%u(%s), saddr=%s, daddr=%s, port_id=%u, process_idx=%u, queue_id=%u", 
+        (int)type, __my_reg_type_2str(type),
+        saddr, daddr, 
+        get_global_cfg_params()->port_id, 
+        get_global_cfg_params()->process_idx, 
+        get_protocol_stack()->queue_id);
+#endif
+
+    if (!use_ltran() && get_global_cfg_params()->tuple_filter) {
+        if (type == REG_RING_TCP_LISTEN_CLOSE) {
+            if (get_global_cfg_params()->is_primary) {
+                delete_user_process_port(qtuple->src_port, PORT_LISTEN);
+            } else {
+                transfer_add_or_delete_listen_port_to_process0(qtuple->src_port,
+                    get_global_cfg_params()->process_idx, 0);
+            }
+        }
+
+        if (type == REG_RING_TCP_CONNECT_CLOSE) {
+            if (get_global_cfg_params()->is_primary) {
+                delete_user_process_port(qtuple->src_port, PORT_CONNECT);
+                uint16_t queue_id = get_protocol_stack()->queue_id;
+                if (queue_id != 0) {
+                    transfer_delete_rule_info_to_process0(qtuple->dst_ip, qtuple->src_port, qtuple->dst_port);
+                }
+            } else {
+                transfer_delete_rule_info_to_process0(qtuple->dst_ip, qtuple->src_port, qtuple->dst_port);
+            }
+        }
+
+        if (type == REG_RING_TCP_CONNECT) {
+            uint16_t queue_id = get_protocol_stack()->queue_id;
+            if (get_global_cfg_params()->is_primary) {
+                add_user_process_port(qtuple->src_port, get_global_cfg_params()->process_idx, PORT_CONNECT, qtuple);
+                if (queue_id != 0) {
+                    transfer_create_rule_info_to_process0(queue_id, qtuple->src_ip, qtuple->dst_ip,
+                        qtuple->src_port, qtuple->dst_port);
+                }
+            } else {
+                transfer_create_rule_info_to_process0(queue_id, qtuple->src_ip, qtuple->dst_ip,
+                    qtuple->src_port, qtuple->dst_port);
+            }
+        }
+
+        if (type == REG_RING_TCP_LISTEN) {
+            if (get_global_cfg_params()->is_primary) {
+                add_user_process_port(qtuple->src_port, get_global_cfg_params()->process_idx, PORT_LISTEN, qtuple);
+            } else {
+                transfer_add_or_delete_listen_port_to_process0(qtuple->src_port,
+                    get_global_cfg_params()->process_idx, 1);
+            }
+        }
+        return 0;
+    }
+    if (!use_ltran()) {
+        return 0;
+    }
+    
+    int32_t ret;
+    uint32_t sent_pkts = 0;
+    void *free_buf[VDEV_REG_QUEUE_SZ];
+    struct reg_ring_msg *tmp_buf = NULL;
+    const uint32_t tbegin = sys_now();
+    struct protocol_stack *stack = get_protocol_stack();
+
+    if (type == REG_RING_TCP_LISTEN || type == REG_RING_TCP_LISTEN_CLOSE) {
+        if (!match_host_addr(qtuple->src_ip)) {
+            LSTACK_LOG(INFO, LSTACK, "lstack ip not match in conf.\n");
+            return 0;
+        }
+    }
+
+    uint32_t reg_index = stack->reg_head++ & DEFAULT_RING_MASK;
+    do {
+        (void)gazelle_ring_sc_dequeue(stack->reg_ring, free_buf, VDEV_REG_QUEUE_SZ);
+
+        if (gazelle_ring_free_count(stack->reg_ring) == 0) {
+            continue;
+        }
+
+        tmp_buf = &stack->reg_buf[reg_index];
+        tmp_buf->type = type;
+        tmp_buf->tid = get_stack_tid();
+        ret = memcpy_s(&tmp_buf->qtuple, sizeof(*qtuple), qtuple, sizeof(struct gazelle_quintuple));
+        if (ret != EOK) {
+            LSTACK_LOG(ERR, LSTACK, "memcpy_s failed ret=%d.\n", ret);
+            return -1;
+        }
+
+        free_buf[0] = tmp_buf;
+        sent_pkts = gazelle_ring_sp_enqueue(stack->reg_ring, free_buf, 1);
+    } while ((sent_pkts < 1) && (ENQUEUE_RING_RETRY_TIMEOUT > sys_now() - tbegin) && get_register_state());
+
+    return (int32_t)sent_pkts;
+}
+
+void vdev_dev_ops_init(struct lstack_dev_ops *dev_ops)
+{
+    if (use_ltran()) {
+        dev_ops->rx_poll = ltran_rx_poll;
+        dev_ops->tx_xmit = ltran_tx_xmit;
+    } else {
+        dev_ops->rx_poll = vdev_rx_poll;
+        dev_ops->tx_xmit = vdev_tx_xmit;
+    }
+}

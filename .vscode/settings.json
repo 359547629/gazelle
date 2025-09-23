@@ -1,0 +1,28 @@
+{
+    "files.associations": {
+        "lstack_log.h": "c",
+        "xiosbase": "c",
+        "lwipopts.h": "c",
+        "chrono": "c",
+        "system_error": "c",
+        "xlocale": "c",
+        "compare": "c",
+        "format": "c",
+        "memory": "c",
+        "ratio": "c",
+        "tuple": "c",
+        "type_traits": "c",
+        "utility": "c",
+        "xmemory": "c",
+        "xstring": "c",
+        "xtr1common": "c",
+        "xutility": "c",
+        "tcp.h": "c",
+        "dpdk_common.h": "c",
+        "gazelle_opt.h": "c",
+        "errno.h": "c",
+        "atomic": "c",
+        "lstack_vdev.h": "c"
+    },
+    "workbench.editor.wrapTabs": true
+}
